@@ -3,7 +3,7 @@
  * and a "Quick review" that flags common course-structure issues.
  */
 (function () {
-  const { ProxyClient, DemoClient } = window.CCC_Canvas;
+  const { ProxyClient } = window.CCC_Canvas;
   const $ = (sel) => document.querySelector(sel);
 
   // Escape anything that came from Canvas before inserting it as HTML.
@@ -32,7 +32,7 @@
     (url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer" title="${esc(label)} (opens in a new tab)">${txt(text)}</a>` : txt(text));
   const canvasEditLink = (htmlUrl, text) => linkTo(canvasEditUrl(htmlUrl), text, 'Edit in Canvas');
 
-  const state = { client: null, courses: [], selected: null, view: 'modules', cache: {}, canvasBase: null, files: [], picked: new Set() };
+  const state = { client: null, courses: [], selected: null, view: 'modules', cache: {}, canvasBase: null, files: [], picked: new Set(), compare: {} };
 
   const store = {
     get(k) { try { return localStorage.getItem(k); } catch { return null; } },
@@ -64,14 +64,14 @@
     setStatus('Connecting…', 'busy');
     try {
       const health = await client.health();
-      // The proxy reports the Canvas host; demo mode doesn't, so links stay off there.
+      // The proxy reports the Canvas host; links stay off if it doesn't.
       state.canvasBase = canvasUrl(health?.canvas);
       // A proxy started before the download route existed answers /download with
       // the static 404. Detect that here rather than letting it look like a
       // Canvas error later.
       state.canDownload = health?.downloads === true;
       const me = await client.self();
-      setStatus(`${client.mode === 'demo' ? 'Demo data' : 'Connected'} · ${me.name}`, client.mode === 'demo' ? 'demo' : 'ok');
+      setStatus(`Connected · ${me.name}`, 'ok');
       await loadCourses();
     } catch (err) {
       setStatus('Connection failed', 'err');
@@ -117,11 +117,16 @@
     if (!c) return;
     state.selected = c;
     renderCourses();
+    // Settings is where exports, dates and the course's own options live, so it
+    // is the one Canvas page worth a direct jump from here.
+    const settings = courseUrl('/settings');
     $('#courseHeader').innerHTML = `
       <div>
         <h2>${txt(c.name)}</h2>
         <p class="course-meta">${esc(c.course_code)} · Canvas ID <code>${c.id}</code> · ${esc(c.term?.name || 'No term')} · ${pill(c.workflow_state === 'available')}</p>
-      </div>`;
+      </div>
+      ${settings ? `<a class="btn btn-small" href="${esc(settings)}" target="_blank" rel="noopener noreferrer"
+         title="Open this course's settings in Canvas (opens in a new tab)">Course Settings</a>` : ''}`;
     $('#subtabs').hidden = false;
     showView(state.view);
   }
@@ -149,6 +154,7 @@
       quizzes: () => cached('quizzes', () => c.quizzes(id)).then(renderQuizzes),
       files: () => cached('files', () => c.files(id)).then(renderFiles),
       review: renderReview,
+      compare: renderCompare,
     }[view];
     run().catch((err) => { if (state.view === view) body.innerHTML = errorBox(err); });
   }
@@ -419,12 +425,10 @@
   function syncDownloadButton() {
     const btn = $('#fileDownload');
     if (!btn) return;
-    const demo = state.client?.mode === 'demo';
-    const oldProxy = !demo && !state.canDownload;
-    btn.disabled = demo || oldProxy || state.picked.size === 0;
+    const oldProxy = !state.canDownload;
+    btn.disabled = oldProxy || state.picked.size === 0;
     btn.title = oldProxy ? 'Stop the proxy (Ctrl+C) and run: node proxy/server.js' : '';
-    btn.textContent = demo ? 'Download needs the proxy'
-      : oldProxy ? 'Restart the proxy to download'
+    btn.textContent = oldProxy ? 'Restart the proxy to download'
       : state.picked.size ? `Download ${state.picked.size} selected (.zip)` : 'Download selected';
   }
 
@@ -656,6 +660,154 @@
     }
   }
 
+  // ---------------- Compare two courses ----------------
+  // Uses the CEI Course Toolkit engine (vendored unchanged) on two Canvas
+  // .imscc exports. READ ONLY: it reads exports Canvas already built.
+
+  const exportLabel = (e) => `${fmtDate(e.created_at)}${e.attachment?.size ? ` · ${fmtSize(e.attachment.size)}` : ''}`;
+
+  const WILL_BUILD = 'No current export — Compare will ask Canvas to build one.';
+
+  function renderCompare() {
+    const c = state.selected;
+    const others = state.courses.filter((x) => x.id !== c.id);
+    const cmp = state.compare;
+    guard('compare', `
+      <p class="hint small">Compares two courses from their Canvas course exports. Compare asks Canvas to build a fresh export of each course when the last one is over an hour old. <strong>Building an export does not change any course content</strong> — no page, assignment, module, file or setting is touched.</p>
+      <div class="compare-grid">
+        <div>
+          <label class="compare-label" for="cmpA">Course</label>
+          <input id="cmpA" type="text" readonly value="${esc(c.name)} · ${c.id}" aria-label="Course being compared from">
+          <p class="hint small" id="cmpAExport">Looking for an export…</p>
+        </div>
+        <div>
+          <label class="compare-label" for="cmpB">Compare with</label>
+          <select id="cmpB" data-compare-b aria-label="Course to compare with">
+            <option value="">Select a course…</option>
+            ${others.map((o) => `<option value="${o.id}"${String(cmp.courseB) === String(o.id) ? ' selected' : ''}>${txt(o.name)} · ${o.id}</option>`).join('')}
+          </select>
+          <p class="hint small" id="cmpBExport">${cmp.courseB ? 'Looking for an export…' : 'Pick a course.'}</p>
+        </div>
+      </div>
+      <div class="filter-bar">
+        <span class="bar-actions"><button type="button" class="btn btn-small" id="cmpRun" data-compare-run disabled>Compare</button></span>
+      </div>
+      <div id="cmpStatus" role="status" aria-live="polite"></div>
+      <div id="cmpResults"></div>`);
+    loadExportFor('A', c.id);
+    if (cmp.courseB) loadExportFor('B', cmp.courseB);
+    if (cmp.result) drawCompareResults(cmp.result);
+  }
+
+  // Finds the newest finished common-cartridge export for one course.
+  async function loadExportFor(side, courseId) {
+    const box = $(`#cmp${side}Export`);
+    try {
+      const list = await state.client.contentExports(courseId);
+      const usable = window.CCC_Compare.usableExports(list);
+      state.compare[side === 'A' ? 'exportA' : 'exportB'] = usable[0] || null;
+      if (box) {
+        // An export under an hour old gets reused; anything older is rebuilt.
+        const recent = usable[0] && Date.now() - Date.parse(usable[0].created_at) < 3600000;
+        box.innerHTML = usable.length
+          ? `Export from ${esc(exportLabel(usable[0]))}${recent ? ' — will be reused' : ' — too old, a fresh one will be built'}`
+          : esc(WILL_BUILD);
+      }
+    } catch (err) {
+      state.compare[side === 'A' ? 'exportA' : 'exportB'] = null;
+      if (box) box.innerHTML = `<span class="pill pill-warn">Could not read exports: ${esc(err.message)}</span>`;
+    }
+    syncCompareButton();
+  }
+
+  function syncCompareButton() {
+    const btn = $('#cmpRun');
+    if (!btn) return;
+    // Compare no longer needs an export to already exist: it builds one.
+    const { courseB, busy } = state.compare;
+    btn.disabled = Boolean(busy) || !courseB;
+    btn.textContent = busy ? 'Comparing…' : 'Compare';
+  }
+
+  async function runCompare() {
+    const cmp = state.compare;
+    const a = state.selected;
+    const b = state.courses.find((x) => String(x.id) === String(cmp.courseB));
+    if (!a || !b) return;
+    cmp.busy = true; syncCompareButton();
+    const status = $('#cmpStatus');
+    const say = (m) => { if (status) status.innerHTML = `<p class="hint small">${esc(m)}…</p>`; };
+    $('#cmpResults').innerHTML = '';
+    try {
+      // A big course can take 10+ seconds; the engine reports its own progress.
+      const result = await window.CCC_Compare.run(
+        { courseId: a.id, name: `${a.name}.imscc`, label: plain(a.name), url: courseUrl('') || '' },
+        { courseId: b.id, name: `${b.name}.imscc`, label: plain(b.name),
+          url: state.canvasBase ? `${state.canvasBase}/courses/${b.id}` : '' },
+        say);
+      cmp.result = { result, aName: a.name, bName: b.name };
+      if (status) status.innerHTML = '';
+      drawCompareResults(cmp.result);
+    } catch (err) {
+      if (status) status.innerHTML = errorBox(err);
+    } finally {
+      cmp.busy = false; syncCompareButton();
+    }
+  }
+
+  // The engine's `details` is a plain-text unified diff: each line starts with
+  // "- ", "+ " or a space. Same shape the toolkit renders, coloured per line.
+  function diffHtml(text) {
+    return String(text || '').split('\n').map((l) => {
+      const cls = l.startsWith('- ') ? 'd' : l.startsWith('+ ') ? 'a' : 'c';
+      return `<span class="${cls}">${esc(l) || '&nbsp;'}</span>`;
+    }).join('');
+  }
+
+  function compareItemHtml(i, seq, names) {
+    const link = (url, label) => (canvasUrl(url) ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${txt(label)}</a>` : '');
+    const l = i.links || {};
+    return `<article class="cmp-item">
+      <h4><span class="cmp-seq">${seq}.</span> ${l.blueprint ? linkTo(canvasUrl(l.blueprint), i.item) : txt(i.item)}
+        ${i.changeType ? `<span class="pill">${esc(i.changeType)}</span>` : ''}
+        ${(i.flags || []).map((f) => `<span class="pill pill-warn">${esc(f)}</span>`).join('')}</h4>
+      ${i.summary ? `<p class="cmp-summary">${esc(i.summary)}</p>` : ''}
+      ${i.location ? `<p class="hint small">${esc(i.location)}</p>` : ''}
+      ${(() => {
+        // Both course names can start the same way, so separate them clearly.
+        const open = [link(l.blueprint, names.a), link(l.previous, names.b)].filter(Boolean);
+        return open.length ? `<p class="hint small">Open: ${open.join(' <span aria-hidden="true">·</span> ')}</p>` : '';
+      })()}
+      ${i.details ? `<details><summary class="cmp-more">Show the changed lines</summary>
+        <div class="diff" tabindex="0" role="region" aria-label="Changed lines for ${esc(i.item || 'this item')}">${diffHtml(i.details)}</div></details>` : ''}
+    </article>`;
+  }
+
+  function drawCompareResults({ result, aName, bName }) {
+    const box = $('#cmpResults');
+    if (!box) return;
+    const items = result.items || [];
+    if (!items.length) {
+      box.innerHTML = '<p class="empty">No differences found between these two exports.</p>';
+      return;
+    }
+    const groups = result.groups || [...new Set(items.map((i) => i.group))].sort();
+    const label = (g) => String(g).replace(/^\d+\s*/, '');
+    let seq = 0;
+    box.innerHTML = `
+      <p class="hint small"><strong>${items.length}</strong> change${items.length === 1 ? '' : 's'} between
+        <strong>${txt(aName)}</strong> and <strong>${txt(bName)}</strong>.
+        Red is the blueprint, green is the other course. Dates, announcements and course-level settings are ignored on purpose.</p>
+      ${groups.map((g) => {
+        const rows = items.filter((i) => i.group === g);
+        if (!rows.length) return '';
+        return `<details class="module" open>
+          <summary><span class="module-name">${esc(label(g))}</span> <span class="count">${rows.length}</span></summary>
+          <div class="cmp-list">${rows.map((i) => compareItemHtml(i, ++seq, { a: aName, b: bName })).join('')}</div>
+        </details>`;
+      }).join('')}`;
+  }
+
   // ---------------- Wire up ----------------
   function init() {
     const saved = store.get('ccc.proxyUrl');
@@ -672,13 +824,22 @@
       store.set('ccc.proxyUrl', url);
       connect(new ProxyClient(url));
     });
-    $('#demoBtn').addEventListener('click', () => connect(new DemoClient(window.CCC_DEMO)));
     $('#courseSearch').addEventListener('input', renderCourses);
     $('#courseFilter').addEventListener('change', renderCourses);
     $('#courses').addEventListener('click', (e) => { const b = e.target.closest('.course-btn'); if (b) selectCourse(b.dataset.id); });
     $('#subtabs').addEventListener('click', (e) => { const b = e.target.closest('button[data-view]'); if (b && state.selected) showView(b.dataset.view); });
     const onFileControl = (e) => {
       const t = e.target;
+      if (t.matches('[data-compare-b]')) {
+        state.compare.courseB = t.value || null;
+        state.compare.exportB = null;
+        state.compare.result = null;
+        $('#cmpBExport').textContent = t.value ? 'Looking for an export…' : 'Pick a course.';
+        $('#cmpResults').innerHTML = '';
+        syncCompareButton();
+        if (t.value) loadExportFor('B', t.value);
+        return;
+      }
       if (t.closest('[data-list-filter]')) return renderListRows(state.view);
       if (t.closest('[data-file-filter]')) return renderFileRows();
       if (t.matches('[data-file-pick]')) {
@@ -701,6 +862,7 @@
       else if (t.closest('[data-export-review]')) exportReview();
       else if (t.closest('[data-export-content]')) { const b = t.closest('[data-export-content]'); exportModuleContent(b, b.dataset.exportContent); }
       else if (t.closest('[data-download-files]')) downloadSelectedFiles(t.closest('[data-download-files]'));
+      else if (t.closest('[data-compare-run]')) runCompare();
       else if (t.closest('[data-load-items]')) loadModuleItems(t.closest('[data-load-items]').dataset.loadItems, t.closest('[data-load-items]'));
     });
   }

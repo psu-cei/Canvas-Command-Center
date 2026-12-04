@@ -51,10 +51,10 @@
         <article class="card">
           <h3>What you need</h3>
           <ul class="tight">
-            <li>PowerShell 7</li>
+            <li>Ollama (runs the model locally)</li>
+            <li>A local model &mdash; qwen3:14b</li>
             <li>Hermes Agent</li>
             <li>A Canvas Access Token</li>
-            <li>An AI model key (e.g., Google AI Studio)</li>
             <li>Node.js LTS (for this dashboard's local proxy)</li>
           </ul>
         </article>
@@ -77,7 +77,7 @@
             <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="d-arrowhead"/></marker>
           </defs>
           <g class="d-node"><rect x="20" y="30" width="200" height="74" rx="12"/><text x="120" y="62">Dashboard (browser)</text><text x="120" y="84" class="d-sub">GitHub Pages or 127.0.0.1</text></g>
-          <g class="d-node"><rect x="20" y="156" width="200" height="74" rx="12"/><text x="120" y="188">Hermes Agent</text><text x="120" y="210" class="d-sub">+ AI model (e.g. AI Studio)</text></g>
+          <g class="d-node"><rect x="20" y="156" width="200" height="74" rx="12"/><text x="120" y="188">Hermes Agent</text><text x="120" y="210" class="d-sub">+ Ollama / qwen3:14b (local)</text></g>
           <g class="d-node d-key"><rect x="330" y="92" width="210" height="80" rx="12"/><text x="435" y="124">Local proxy</text><text x="435" y="146" class="d-sub">holds token · GET only</text></g>
           <g class="d-node"><rect x="640" y="30" width="200" height="74" rx="12"/><text x="740" y="62">Canvas REST API</text><text x="740" y="84" class="d-sub">/api/v1/…</text></g>
           <g class="d-node d-muted"><rect x="640" y="156" width="200" height="74" rx="12"/><text x="740" y="188">Google Docs</text><text x="740" y="210" class="d-sub">drafts · review reports</text></g>
@@ -146,11 +146,10 @@
           <label for="proxyUrl">Local proxy</label>
           <input id="proxyUrl" type="url" spellcheck="false" autocomplete="off" value="http://127.0.0.1:8787">
           <button class="btn" id="connectBtn" type="button">Connect</button>
-          <button class="btn btn-ghost" id="demoBtn" type="button">Use demo data</button>
         </div>
         <div class="status" id="connStatus" role="status" aria-live="polite">Not connected</div>
       </div>
-      <p class="hint">The dashboard never asks for your token. It talks to the proxy you run on your own computer (see guide step “Start the local proxy”). <span class="badge badge-read">READ ONLY</span> Nothing on this tab changes Canvas.</p>
+      <p class="hint">The dashboard never asks for your token. It talks to the proxy you run on your own computer (see guide step “Start the local proxy”). <span class="badge badge-read">READ ONLY</span> Nothing on this tab changes course content. Compare can ask Canvas to build a course export.</p>
 
       <div class="dash">
         <aside class="course-list card">
@@ -176,7 +175,8 @@
             <button data-view="assignments" aria-selected="false">Assignments</button>
             <button data-view="quizzes" aria-selected="false">Quizzes</button>
             <button data-view="files" aria-selected="false">Files</button>
-            <button data-view="review" aria-selected="false">Quick review</button>
+            <button data-view="review" aria-selected="false">Issues</button>
+            <button data-view="compare" aria-selected="false">Compare</button>
           </nav>
           <div id="viewBody" class="view-body"></div>
         </section>
@@ -226,8 +226,11 @@
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
   <script src="assets/js/guide-data.js"></script>
-  <script src="assets/js/demo-data.js"></script>
   <script src="assets/js/canvas-client.js"></script>
+  <script src="assets/js/vendor/jszip.min.js"></script>
+  <script src="assets/js/vendor/compare-core.js"></script>
+  <script src="assets/js/vendor/items.js"></script>
+  <script src="assets/js/compare.js"></script>
   <script src="assets/js/zip.js"></script>
   <script src="assets/js/content-export.js"></script>
   <script src="assets/js/docx-export.js"></script>

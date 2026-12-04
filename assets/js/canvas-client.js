@@ -61,6 +61,8 @@
     discussions(id) { return this.get(`/api/v1/courses/${id}/discussion_topics`, { per_page: 100 }, true); }
     quizzes(id) { return this.get(`/api/v1/courses/${id}/quizzes`, { per_page: 100 }, true); }
     files(id) { return this.get(`/api/v1/courses/${id}/files`, { per_page: 100, sort: 'name' }, true); }
+    // Past course exports. Creating one is a POST, which this proxy refuses.
+    contentExports(id) { return this.get(`/api/v1/courses/${id}/content_exports`, { per_page: 100 }, true); }
   }
 
   class DemoClient {
@@ -89,6 +91,7 @@
     announcements(id) { return this._(this._c(id).announcements); }
     quizzes(id) { return this._(this._c(id).quizzes); }
     files(id) { return this._(this._c(id).files); }
+    contentExports() { return this._([]); }   // demo data has no real exports
   }
 
   window.CCC_Canvas = { ProxyClient, DemoClient, CanvasError };

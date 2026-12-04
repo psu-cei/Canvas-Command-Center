@@ -8,10 +8,17 @@
  *   server on your own computer, and this server adds the token when it calls
  *   Canvas. The token never leaves your machine except in requests to Canvas.
  *
- * SAFETY MODEL (v2)
- *   - READ ONLY: only HTTP GET is forwarded. Nothing here MODIFIES CANVAS.
- *   - Two read routes exist: the Canvas API allowlist (ALLOWED_PATHS), and
- *     /download/:course_id/:file_id, which streams one course file's bytes.
+ * SAFETY MODEL (v3)
+ *   - The /api/v1 passthrough is GET-ONLY. It never forwards a write.
+ *   - Read routes: the Canvas API allowlist (ALLOWED_PATHS),
+ *     /download/:course_id/:file_id (one course file), and
+ *     /export/:course_id/:export_id (one finished .imscc).
+ *   - ONE write exception: POST /create-export/:course_id asks Canvas to build
+ *     a course export. It is a named route, not a passthrough, and the proxy
+ *     fixes the request body itself, so the browser cannot choose what is sent.
+ *     A content export does NOT alter course content: no page, assignment,
+ *     module, file or setting changes. It creates an export job and a
+ *     downloadable file. Nothing else may be written through this proxy.
  *   - The download route serves file CONTENT, not just metadata. It is reachable
  *     from whatever ALLOWED_ORIGINS permits, so adding a public origin there
  *     lets any page on that origin pull this user's Canvas files. Keep
@@ -48,6 +55,8 @@ const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '')
 const MAX_PAGES = Number(process.env.MAX_PAGES || 20); // pagination safety cap
 // Refuse very large files rather than buffering them in memory. Raise if needed.
 const MAX_DOWNLOAD_BYTES = Number(process.env.MAX_DOWNLOAD_BYTES || 100 * 1024 * 1024);
+// Course exports (.imscc) are whole courses, so they run much larger than one file.
+const MAX_EXPORT_BYTES = Number(process.env.MAX_EXPORT_BYTES || 500 * 1024 * 1024);
 
 // The static dashboard lives one folder up (the repository root).
 const SITE_ROOT = path.resolve(__dirname, '..');
@@ -66,6 +75,8 @@ const ALLOWED_PATHS = [
   /^\/courses\/\d+\/discussion_topics$/,               // GET .../discussion_topics
   /^\/courses\/\d+\/quizzes$/,                         // GET .../quizzes (Classic Quizzes)
   /^\/courses\/\d+\/files$/,                           // GET .../files
+  /^\/courses\/\d+\/content_exports$/,                 // GET .../content_exports (list past exports)
+  /^\/courses\/\d+\/content_exports\/\d+$/,            // GET .../content_exports/:id (poll one)
 ];
 
 // ---------------------------------------------------------------------------
@@ -95,11 +106,22 @@ const server = http.createServer(async (req, res) => {
   if (origin && isAllowedOrigin(origin)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
     // Chrome's Private/Local Network Access checks: a public HTTPS page
     // (GitHub Pages) calling 127.0.0.1 must be explicitly permitted.
     res.setHeader('Access-Control-Allow-Private-Network', 'true');
+  }
+
+  // Create-export: the single write this proxy performs. See SAFETY MODEL.
+  if (url.pathname.startsWith('/create-export/')) {
+    if (origin && !isAllowedOrigin(origin)) {
+      return sendJson(res, 403, { error: `Origin ${origin} is not in ALLOWED_ORIGINS.` });
+    }
+    if (req.method !== 'POST') {
+      return sendJson(res, 405, { error: 'Use POST to create an export.' });
+    }
+    return createExport(url, res);
   }
 
   if (req.method === 'OPTIONS') {
@@ -109,7 +131,7 @@ const server = http.createServer(async (req, res) => {
 
   // Health check used by the dashboard's "Test connection" button.
   if (url.pathname === '/health') {
-    return sendJson(res, 200, { ok: true, mode: 'read-only', canvas: CANVAS_BASE_URL, downloads: true });
+    return sendJson(res, 200, { ok: true, mode: 'read-only', canvas: CANVAS_BASE_URL, downloads: true, exports: true, createExports: true });
   }
 
   if (url.pathname.startsWith('/api/v1/')) {
@@ -120,6 +142,19 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 405, { error: 'This proxy is READ ONLY. Only GET is allowed.' });
     }
     return proxyCanvas(url, res);
+  }
+
+  // Course export download: streams one .imscc Canvas already built. READ ONLY.
+  // Separate from /download because an export's attachment is not a course file,
+  // so it cannot be looked up through /courses/:id/files/:id.
+  if (url.pathname.startsWith('/export/')) {
+    if (origin && !isAllowedOrigin(origin)) {
+      return sendJson(res, 403, { error: `Origin ${origin} is not in ALLOWED_ORIGINS.` });
+    }
+    if (req.method !== 'GET') {
+      return sendJson(res, 405, { error: 'This proxy is READ ONLY. Only GET is allowed.' });
+    }
+    return proxyExport(url, res);
   }
 
   // File download: streams ONE course file's bytes. READ ONLY.
@@ -145,6 +180,8 @@ server.listen(PORT, HOST, () => {
   console.log(`  Canvas    : ${CANVAS_BASE_URL}`);
   console.log(`  Origins   : ${ALLOWED_ORIGINS.length ? ALLOWED_ORIGINS.join(', ') : '(same-origin only)'}`);
   console.log(`  Downloads : /download/:course_id/:file_id  (cap ${Math.round(MAX_DOWNLOAD_BYTES / 1048576)} MB)`);
+  console.log(`  Exports   : /export/:course_id/:export_id  (cap ${Math.round(MAX_EXPORT_BYTES / 1048576)} MB)`);
+  console.log('  WRITE     : POST /create-export/:course_id  (builds a .imscc; changes no course content)');
   console.log('  Stop with Ctrl+C');
   console.log('');
 });
@@ -202,6 +239,105 @@ async function proxyCanvas(url, res) {
       }
     }
     return sendJson(res, 200, collected);
+  } catch (err) {
+    return sendJson(res, 502, { error: 'Could not reach Canvas', detail: String(err.message || err) });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 3b. Create a course export  — THE ONLY WRITE IN THIS PROXY
+// ---------------------------------------------------------------------------
+// POST /api/v1/courses/:id/content_exports asks Canvas to build a .imscc.
+// The body is built HERE, not taken from the browser, so this route can only
+// ever request a common cartridge for one course and nothing else.
+async function createExport(url, res) {
+  const m = /^\/create-export\/(\d+)$/.exec(url.pathname);
+  if (!m) return sendJson(res, 400, { error: 'Expected /create-export/:course_id' });
+  const courseId = m[1];
+
+  try {
+    const body = new URLSearchParams({
+      export_type: 'common_cartridge',
+      skip_notifications: 'true',     // don't email the user when it finishes
+    });
+    const made = await fetch(`${CANVAS_BASE_URL}/api/v1/courses/${courseId}/content_exports`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${CANVAS_TOKEN}`,
+        Accept: 'application/json',
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body,
+    });
+    const text = await made.text();
+    let parsed; try { parsed = text ? JSON.parse(text) : null; } catch { parsed = { raw: text }; }
+    if (!made.ok) {
+      return sendJson(res, made.status, {
+        error: 'Canvas would not start the export', status: made.status,
+        hint: made.status === 403
+          ? 'Your Canvas role may not allow exporting this course.'
+          : hintFor(made.status),
+        canvas: parsed,
+      });
+    }
+    console.log(`  → created export ${parsed && parsed.id} for course ${courseId}`);
+    return sendJson(res, 200, parsed);
+  } catch (err) {
+    return sendJson(res, 502, { error: 'Could not reach Canvas', detail: String(err.message || err) });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 4a. Course export downloads
+// ---------------------------------------------------------------------------
+// Canvas builds a .imscc when someone runs Settings -> Export Course Content.
+// This streams an export that ALREADY EXISTS. It does not create one: creating
+// an export is a POST, and this proxy stays GET-only on purpose.
+async function proxyExport(url, res) {
+  const m = /^\/export\/(\d+)\/(\d+)$/.exec(url.pathname);
+  if (!m) return sendJson(res, 400, { error: 'Expected /export/:course_id/:export_id' });
+  const [, courseId, exportId] = m;
+
+  try {
+    const metaRes = await fetch(`${CANVAS_BASE_URL}/api/v1/courses/${courseId}/content_exports/${exportId}`, {
+      headers: { Authorization: `Bearer ${CANVAS_TOKEN}`, Accept: 'application/json' },
+    });
+    if (!metaRes.ok) {
+      return sendJson(res, metaRes.status, {
+        error: 'Canvas returned an error', status: metaRes.status, hint: hintFor(metaRes.status),
+      });
+    }
+    const exp = await metaRes.json();
+    if (exp.workflow_state !== 'exported') {
+      return sendJson(res, 409, {
+        error: `That export is "${exp.workflow_state}", not finished.`,
+        hint: 'Wait for Canvas to finish building it, then try again.',
+      });
+    }
+    if (!exp.attachment || !exp.attachment.url) {
+      return sendJson(res, 404, { error: 'That export has no downloadable file (it may have expired).' });
+    }
+    const size = Number(exp.attachment.size || 0);
+    if (size > MAX_EXPORT_BYTES) {
+      return sendJson(res, 413, {
+        error: `That export is ${size} bytes; the cap is ${MAX_EXPORT_BYTES}.`,
+        hint: 'Raise MAX_EXPORT_BYTES in proxy/.env to allow it.',
+      });
+    }
+
+    // The attachment URL carries a short-lived verifier. Used here, never sent
+    // to the browser.
+    const binRes = await fetch(exp.attachment.url);
+    if (!binRes.ok) {
+      return sendJson(res, binRes.status, { error: 'Could not fetch the export file from Canvas.' });
+    }
+    const buf = Buffer.from(await binRes.arrayBuffer());
+    res.writeHead(200, {
+      'Content-Type': 'application/zip',
+      'Content-Length': buf.length,
+      'Cache-Control': 'no-store',
+    });
+    return res.end(buf);
   } catch (err) {
     return sendJson(res, 502, { error: 'Could not reach Canvas', detail: String(err.message || err) });
   }
@@ -311,7 +447,12 @@ function serveStatic(pathname, res) {
   }
   fs.readFile(file, (err, data) => {
     if (err) { res.writeHead(404); return res.end('Not found'); }
-    res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream' });
+    // no-store: this is a local dev server, and without it browsers heuristically
+    // cache the JS/CSS and keep serving an old build after every edit.
+    res.writeHead(200, {
+      'Content-Type': MIME[path.extname(file)] || 'application/octet-stream',
+      'Cache-Control': 'no-store, must-revalidate',
+    });
     res.end(data);
   });
 }

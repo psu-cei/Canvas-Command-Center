@@ -24,7 +24,9 @@ with no pages", "compare the module structure of these two sections", or
 - The proxy holds the Canvas token. **You never need, request, print, or store
   the Canvas token.** If a user pastes a token into chat, tell them to revoke
   it and put it only in `proxy/.env`.
-- The proxy only allows GET requests to an allowlist of endpoints. Any request
+- The proxy allows GET requests to an allowlist of endpoints, plus one POST route
+  (`/create-export/:course_id`) used only by the dashboard's Compare tab. This skill
+  never calls it and performs GET requests only. Any request
   that would change Canvas will be refused — that is intended.
 
 ## Procedure

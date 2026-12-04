@@ -199,7 +199,7 @@ PARAMETER num_ctx 64000</code></pre>
       why: 'Publishes the guide and dashboard at https://[username].github.io/canvas-command-center/.',
       body: '<p>In the repository: <em>Settings → Pages → Build and deployment → Source: Deploy from a branch → Branch: main, folder: / (root) → Save</em>. The included <code>.nojekyll</code> file tells GitHub to serve the files as they are.</p>',
       commands: [],
-      verify: 'After a minute or two, the Pages URL shows this site. The dashboard\'s <em>Use demo data</em> button works there.',
+      verify: 'After a minute or two, the Pages URL shows this site. Overview, Setup guide, and Resources work there; the Canvas dashboard also needs the local proxy running on your own computer.',
     },
     {
       id: 's13', phase: 'p4', title: 'Configure and start the local proxy', source: 'project', badge: 'read',
@@ -220,7 +220,7 @@ PARAMETER num_ctx 64000</code></pre>
       body: `<p>Two ways to open it:</p>
         <ul><li><strong>Easiest:</strong> <code>http://127.0.0.1:8787/</code>. The proxy serves the dashboard itself, with no cross-site setup.</li>
         <li><strong>From GitHub Pages:</strong> open your Pages URL, go to <em>Canvas dashboard</em>, and click <em>Connect</em>. Chrome may ask to allow access to devices on your local network; allow it for this site. Safari may block HTTPS pages from calling localhost, so use the first option there.</li></ul>
-        <p>Select your sandbox course and browse Modules, Pages, Assignments, Discussions, Quizzes, and Files, then try <em>Quick review</em>.</p>`,
+        <p>Select your sandbox course and browse Syllabus, Modules, Pages, Announcements, Discussions, Assignments, Quizzes, and Files, then try <em>Issues</em> to see what it flags. <em>Compare</em> diffs this course against another one.</p>`,
       commands: [],
       verify: 'Your courses load, and the sandbox course\'s modules match what you see in Canvas.',
     },
